@@ -2,211 +2,202 @@ pipeline {
     agent any
 
     parameters {
-        // ── Target cluster ──────────────────────────────────────────────────
-        string(
-            name: 'CLUSTER_NAME',
-            defaultValue: 'eks-prod',
-            description: 'EKS cluster name (used for aws eks update-kubeconfig)'
-        )
-        string(
-            name: 'AWS_REGION',
-            defaultValue: 'us-east-1',
-            description: 'AWS region where the cluster lives'
-        )
-        choice(
-            name: 'ENVIRONMENT',
-            choices: ['dev', 'staging', 'prod'],
-            description: 'Target environment — controls which AWS credential set is used'
-        )
+        string(name: 'SERVICE_NAME', defaultValue: 'namespaces', description: 'Folder name under Kubernetes root, for example namespaces, coredns, ip-masq, storage-class.')
+        string(name: 'NAMESPACE', defaultValue: '', description: 'Target namespace. Leave empty for cluster-scoped resources or manifests that already set metadata.namespace.')
+        string(name: 'KUBE_CONTEXT', defaultValue: '', description: 'Optional kube context to use after kubeconfig is configured.')
+        choice(name: 'AUTH_METHOD', choices: ['kubeconfig', 'aws-eks', 'azure-aks', 'current-context'], description: 'How Jenkins should authenticate to the Kubernetes cluster.')
+        string(name: 'KUBECONFIG_CREDENTIAL_ID', defaultValue: 'kubeconfig', description: 'Jenkins Secret file credential ID used when AUTH_METHOD=kubeconfig.')
+        string(name: 'CLUSTER_NAME', defaultValue: '', description: 'Cluster name for aws-eks or azure-aks.')
+        string(name: 'AWS_REGION', defaultValue: 'ap-southeast-1', description: 'AWS region when AUTH_METHOD=aws-eks.')
+        string(name: 'AZURE_RESOURCE_GROUP', defaultValue: '', description: 'Azure resource group when AUTH_METHOD=azure-aks.')
+        string(name: 'KUBERNETES_ROOT', defaultValue: 'kubernetes', description: 'Path to Kubernetes folders inside the checked-out repo.')
+        string(name: 'MANIFEST_REPO_URL', defaultValue: '', description: 'Optional Git URL for the Kubernetes manifests repo. Leave empty to use current checkout.')
+        string(name: 'MANIFEST_REPO_BRANCH', defaultValue: 'main', description: 'Branch to checkout when MANIFEST_REPO_URL is set.')
+        booleanParam(name: 'RECURSIVE', defaultValue: true, description: 'Apply manifest folders recursively.')
+        booleanParam(name: 'DRY_RUN', defaultValue: true, description: 'Use kubectl apply --dry-run=server and do not change the cluster.')
+        booleanParam(name: 'VALIDATE_ONLY', defaultValue: false, description: 'Stop after validation and server dry-run.')
+        booleanParam(name: 'PRUNE', defaultValue: false, description: 'Run kubectl apply --prune. Use only with a safe label selector.')
+        string(name: 'PRUNE_LABEL', defaultValue: 'app.kubernetes.io/managed-by=kubectl', description: 'Label selector used with --prune.')
+        booleanParam(name: 'REQUIRE_APPROVAL', defaultValue: true, description: 'Ask for manual approval before a real apply.')
+    }
 
-        // ── Manifest targeting ──────────────────────────────────────────────
-        string(
-            name: 'NAMESPACE',
-            defaultValue: 'default',
-            description: 'Kubernetes namespace to apply manifests into (overrides metadata.namespace in YAML)'
-        )
-        string(
-            name: 'MANIFEST_PATH',
-            defaultValue: 'kubernetes/',
-            description: '''Path (relative to repo root) to the manifest file or directory to apply.
-Examples:
-  kubernetes/namespaces/namespaces.yaml      → single file
-  kubernetes/namespaces/                     → all files in folder
-  kubernetes/                                → entire tree (recursive)'''
-        )
-        booleanParam(
-            name: 'RECURSIVE',
-            defaultValue: true,
-            description: 'Pass --recursive to kubectl apply (only applies when MANIFEST_PATH is a directory)'
-        )
-        booleanParam(
-            name: 'DRY_RUN',
-            defaultValue: false,
-            description: 'Run kubectl apply --dry-run=server (no real changes — good for PR validation)'
-        )
-        booleanParam(
-            name: 'PRUNE',
-            defaultValue: false,
-            description: 'Add --prune to kubectl apply (removes resources in the cluster not present in the manifests). Use with caution.'
-        )
-        string(
-            name: 'PRUNE_LABEL',
-            defaultValue: 'app.kubernetes.io/managed-by=kubectl',
-            description: 'Label selector used with --prune (only resources matching this label are pruned)'
-        )
+    environment {
+        KUBECONFIG = "${WORKSPACE}/.kube/config"
+        SRC_DIR = "${WORKSPACE}/source"
     }
 
     options {
-        buildDiscarder(logRotator(numToKeepStr: '20'))
-        timeout(time: 20, unit: 'MINUTES')
-        timestamps()
-        disableConcurrentBuilds()
         ansiColor('xterm')
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        disableConcurrentBuilds()
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
     }
 
     stages {
-
         stage('Checkout') {
             steps {
                 checkout scm
                 script {
-                    env.GIT_COMMIT_SHORT = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    if (params.MANIFEST_REPO_URL?.trim()) {
+                        dir(env.SRC_DIR) {
+                            git branch: params.MANIFEST_REPO_BRANCH, url: params.MANIFEST_REPO_URL
+                        }
+                        env.K8S_ROOT_ABS = "${env.SRC_DIR}/${params.KUBERNETES_ROOT}"
+                    } else {
+                        env.K8S_ROOT_ABS = "${env.WORKSPACE}/${params.KUBERNETES_ROOT}"
+                    }
+                }
+            }
+        }
+
+        stage('Resolve Input') {
+            steps {
+                script {
+                    validateName('SERVICE_NAME', params.SERVICE_NAME)
+                    validatePath('KUBERNETES_ROOT', params.KUBERNETES_ROOT)
+
+                    env.MANIFEST_PATH = "${env.K8S_ROOT_ABS}/${params.SERVICE_NAME}"
+                    if (!fileExists(env.MANIFEST_PATH)) {
+                        error("Manifest folder not found: ${env.MANIFEST_PATH}")
+                    }
+
+                    def manifestCount = sh(
+                        script: "find '${env.MANIFEST_PATH}' -type f \\( -name '*.yaml' -o -name '*.yml' \\) | wc -l",
+                        returnStdout: true
+                    ).trim()
+
+                    if (manifestCount == '0') {
+                        error("No YAML manifest files found in ${env.MANIFEST_PATH}")
+                    }
+
                     echo """
-Repo @ ${env.GIT_COMMIT_SHORT}
-  cluster   : ${params.CLUSTER_NAME} (${params.AWS_REGION})
-  env       : ${params.ENVIRONMENT}
-  namespace : ${params.NAMESPACE}
-  path      : ${params.MANIFEST_PATH}
-  recursive : ${params.RECURSIVE}
-  dry-run   : ${params.DRY_RUN}
-  prune     : ${params.PRUNE}
+Kubernetes YAML deploy
+  service    : ${params.SERVICE_NAME}
+  namespace  : ${params.NAMESPACE ?: '(manifest/default)'}
+  auth       : ${params.AUTH_METHOD}
+  cluster    : ${params.CLUSTER_NAME ?: '(from kubeconfig/current context)'}
+  context    : ${params.KUBE_CONTEXT ?: '(default)'}
+  path       : ${env.MANIFEST_PATH}
+  yaml files : ${manifestCount}
+  dry run    : ${params.DRY_RUN}
 """
                 }
             }
         }
 
-        stage('Validate Manifests') {
+        stage('Configure Cluster') {
             steps {
                 script {
-                    // kubeval / kubectl --dry-run=client for syntax check before touching the cluster
-                    def recursiveFlag = params.RECURSIVE ? '--recursive' : ''
+                    sh "mkdir -p '${env.WORKSPACE}/.kube'"
+
+                    if (params.AUTH_METHOD == 'kubeconfig') {
+                        if (!params.KUBECONFIG_CREDENTIAL_ID?.trim()) {
+                            error('KUBECONFIG_CREDENTIAL_ID is required when AUTH_METHOD=kubeconfig.')
+                        }
+                        withCredentials([file(credentialsId: params.KUBECONFIG_CREDENTIAL_ID, variable: 'KCFG')]) {
+                            sh "cp \"\$KCFG\" '${env.KUBECONFIG}'"
+                        }
+                    } else if (params.AUTH_METHOD == 'aws-eks') {
+                        requireParam('CLUSTER_NAME', params.CLUSTER_NAME)
+                        requireParam('AWS_REGION', params.AWS_REGION)
+                        sh "aws eks update-kubeconfig --name '${params.CLUSTER_NAME}' --region '${params.AWS_REGION}' --kubeconfig '${env.KUBECONFIG}'"
+                    } else if (params.AUTH_METHOD == 'azure-aks') {
+                        requireParam('CLUSTER_NAME', params.CLUSTER_NAME)
+                        requireParam('AZURE_RESOURCE_GROUP', params.AZURE_RESOURCE_GROUP)
+                        sh "az aks get-credentials --resource-group '${params.AZURE_RESOURCE_GROUP}' --name '${params.CLUSTER_NAME}' --file '${env.KUBECONFIG}' --overwrite-existing"
+                    } else {
+                        sh "KUBECONFIG= kubectl config view --minify --raw > '${env.KUBECONFIG}'"
+                    }
+
+                    if (params.KUBE_CONTEXT?.trim()) {
+                        sh "kubectl --kubeconfig '${env.KUBECONFIG}' config use-context '${params.KUBE_CONTEXT}'"
+                    }
+
                     sh """
-                        echo "=== Syntax check (client-side dry-run) ==="
-                        kubectl apply \\
-                            -f '${params.MANIFEST_PATH}' \\
-                            ${recursiveFlag} \\
-                            --dry-run=client \\
-                            --validate=true 2>&1
+                        kubectl --kubeconfig '${env.KUBECONFIG}' cluster-info
+                        kubectl --kubeconfig '${env.KUBECONFIG}' config current-context
                     """
                 }
             }
         }
 
-        stage('Configure kubectl') {
+        stage('Client Validation') {
             steps {
-                withCredentials([
-                    string(credentialsId: "aws-account-id-${params.ENVIRONMENT}", variable: 'AWS_ACCOUNT_ID'),
-                    string(credentialsId: 'aws-access-key-id',     variable: 'AWS_ACCESS_KEY_ID'),
-                    string(credentialsId: 'aws-secret-access-key', variable: 'AWS_SECRET_ACCESS_KEY')
-                ]) {
+                script {
+                    def namespaceFlag = params.NAMESPACE?.trim() ? "-n '${params.NAMESPACE}'" : ''
+                    def recursiveFlag = params.RECURSIVE ? '--recursive' : ''
+
                     sh """
-                        aws eks update-kubeconfig \\
-                            --name   '${params.CLUSTER_NAME}' \\
-                            --region '${params.AWS_REGION}' \\
-                            --kubeconfig '${WORKSPACE}/.kube/config'
+                        kubectl apply \
+                            --kubeconfig '${env.KUBECONFIG}' \
+                            -f '${env.MANIFEST_PATH}' \
+                            ${namespaceFlag} \
+                            ${recursiveFlag} \
+                            --dry-run=client \
+                            --validate=true
                     """
                 }
-                sh """
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' cluster-info
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' version --short 2>/dev/null || \
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' version
-                """
             }
         }
 
-        stage('Server-side Diff') {
+        stage('Server Dry Run') {
+            steps {
+                script {
+                    def namespaceFlag = params.NAMESPACE?.trim() ? "-n '${params.NAMESPACE}'" : ''
+                    def recursiveFlag = params.RECURSIVE ? '--recursive' : ''
+
+                    sh """
+                        kubectl apply \
+                            --kubeconfig '${env.KUBECONFIG}' \
+                            -f '${env.MANIFEST_PATH}' \
+                            ${namespaceFlag} \
+                            ${recursiveFlag} \
+                            --dry-run=server
+                    """
+                }
+            }
+        }
+
+        stage('Approval') {
             when {
-                expression { !params.DRY_RUN }
+                expression { !params.DRY_RUN && !params.VALIDATE_ONLY && params.REQUIRE_APPROVAL }
             }
             steps {
-                script {
-                    def recursiveFlag = params.RECURSIVE ? '--recursive' : ''
-                    sh """
-                        echo "=== Server-side dry-run diff ==="
-                        kubectl apply \\
-                            --kubeconfig='${WORKSPACE}/.kube/config' \\
-                            -f '${params.MANIFEST_PATH}' \\
-                            -n '${params.NAMESPACE}' \\
-                            ${recursiveFlag} \\
-                            --dry-run=server 2>&1 || true
-                    """
-                }
+                input message: "Apply ${params.SERVICE_NAME} to ${params.CLUSTER_NAME ?: params.KUBE_CONTEXT ?: 'current cluster'} / ${params.NAMESPACE ?: 'manifest namespace'}?", ok: 'Apply'
             }
         }
 
-        stage('Apply Manifests') {
+        stage('Apply') {
+            when {
+                expression { !params.DRY_RUN && !params.VALIDATE_ONLY }
+            }
             steps {
                 script {
-                    def recursiveFlag = params.RECURSIVE       ? '--recursive'                             : ''
-                    def dryRunFlag    = params.DRY_RUN         ? '--dry-run=server'                        : ''
-                    def pruneFlag     = (params.PRUNE && !params.DRY_RUN) \
-                                          ? "--prune -l '${params.PRUNE_LABEL}'"                           : ''
+                    def namespaceFlag = params.NAMESPACE?.trim() ? "-n '${params.NAMESPACE}'" : ''
+                    def recursiveFlag = params.RECURSIVE ? '--recursive' : ''
+                    def pruneFlag = params.PRUNE ? "--prune -l '${params.PRUNE_LABEL}'" : ''
 
                     sh """
-                        echo "=== kubectl apply ==="
-                        kubectl apply \\
-                            --kubeconfig='${WORKSPACE}/.kube/config' \\
-                            -f '${params.MANIFEST_PATH}' \\
-                            -n '${params.NAMESPACE}' \\
-                            ${recursiveFlag} \\
-                            ${dryRunFlag} \\
+                        kubectl apply \
+                            --kubeconfig '${env.KUBECONFIG}' \
+                            -f '${env.MANIFEST_PATH}' \
+                            ${namespaceFlag} \
+                            ${recursiveFlag} \
                             ${pruneFlag}
                     """
                 }
             }
         }
 
-        stage('Wait for Rollouts') {
-            when {
-                expression { !params.DRY_RUN }
-            }
-            steps {
-                sh """
-                    echo "=== Waiting for Deployments in ${params.NAMESPACE} ==="
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' \\
-                        rollout status deployment \\
-                        -n '${params.NAMESPACE}' \\
-                        --timeout=300s || true
-
-                    echo "=== Waiting for DaemonSets in ${params.NAMESPACE} ==="
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' \\
-                        rollout status daemonset \\
-                        -n '${params.NAMESPACE}' \\
-                        --timeout=300s || true
-
-                    echo "=== Waiting for StatefulSets in ${params.NAMESPACE} ==="
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' \\
-                        rollout status statefulset \\
-                        -n '${params.NAMESPACE}' \\
-                        --timeout=300s || true
-                """
-            }
-        }
-
         stage('Verify') {
             when {
-                expression { !params.DRY_RUN }
+                expression { !params.DRY_RUN && !params.VALIDATE_ONLY && params.NAMESPACE?.trim() }
             }
             steps {
                 sh """
-                    echo "=== Pods in ${params.NAMESPACE} ==="
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' \\
-                        get pods -n '${params.NAMESPACE}' -o wide
-
-                    echo "=== Events (last 20) in ${params.NAMESPACE} ==="
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' \\
-                        get events -n '${params.NAMESPACE}' \\
-                        --sort-by='.lastTimestamp' | tail -20
+                    kubectl --kubeconfig '${env.KUBECONFIG}' get all -n '${params.NAMESPACE}' -o wide || true
+                    kubectl --kubeconfig '${env.KUBECONFIG}' get events -n '${params.NAMESPACE}' --sort-by='.lastTimestamp' | tail -30 || true
                 """
             }
         }
@@ -214,14 +205,38 @@ Repo @ ${env.GIT_COMMIT_SHORT}
 
     post {
         always {
-            sh 'rm -rf "${WORKSPACE}/.kube" || true'
-            cleanWs()
+            sh "rm -rf '${env.WORKSPACE}/.kube' '${env.SRC_DIR}' || true"
+            cleanWs(deleteDirs: true, disableDeferredWipeout: true)
         }
         success {
-            echo "✅ Applied ${params.MANIFEST_PATH} → ${params.CLUSTER_NAME}/${params.NAMESPACE} [${params.ENVIRONMENT}]${params.DRY_RUN ? ' (DRY RUN)' : ''}"
+            echo "Kubernetes YAML pipeline completed for ${params.SERVICE_NAME}."
         }
         failure {
-            echo "❌ kubectl apply failed — check stage logs above."
+            echo "Kubernetes YAML pipeline failed for ${params.SERVICE_NAME}."
         }
+    }
+}
+
+void validateName(String field, String value) {
+    if (!value?.trim()) {
+        error("${field} is required.")
+    }
+    if (!(value ==~ /^[A-Za-z0-9._-]+$/)) {
+        error("${field} may contain only letters, numbers, dot, underscore, and dash.")
+    }
+}
+
+void validatePath(String field, String value) {
+    if (!value?.trim()) {
+        error("${field} is required.")
+    }
+    if (value.contains('..') || value.startsWith('/') || value.startsWith('\\')) {
+        error("${field} must be a relative path without '..'.")
+    }
+}
+
+void requireParam(String field, String value) {
+    if (!value?.trim()) {
+        error("${field} is required.")
     }
 }

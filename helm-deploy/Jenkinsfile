@@ -2,265 +2,254 @@ pipeline {
     agent any
 
     parameters {
-        // ── Target cluster ──────────────────────────────────────────────────
-        string(
-            name: 'CLUSTER_NAME',
-            defaultValue: 'eks-prod',
-            description: 'EKS cluster name (used for aws eks update-kubeconfig)'
-        )
-        string(
-            name: 'AWS_REGION',
-            defaultValue: 'us-east-1',
-            description: 'AWS region where the cluster lives'
-        )
-        choice(
-            name: 'ENVIRONMENT',
-            choices: ['dev', 'staging', 'prod'],
-            description: 'Deployment environment (used for credential lookup and value overrides)'
-        )
-
-        // ── Helm release ────────────────────────────────────────────────────
-        choice(
-            name: 'CHART',
-            choices: [
-                'nginx-ingress',
-                'external-dns',
-                'istio-base',
-                'istio-istiod',
-                'cert-manager',
-                'kube-prometheus-stack'
-            ],
-            description: 'Which Helm chart to deploy'
-        )
-        string(
-            name: 'RELEASE_NAME',
-            defaultValue: '',
-            description: 'Helm release name (leave blank to use chart default, e.g. ingress-nginx)'
-        )
-        string(
-            name: 'CHART_VERSION',
-            defaultValue: '',
-            description: 'Helm chart version to pin (leave blank for latest)'
-        )
-        string(
-            name: 'NAMESPACE',
-            defaultValue: '',
-            description: 'Kubernetes namespace to deploy into (leave blank to use chart default)'
-        )
-        string(
-            name: 'EXTRA_HELM_ARGS',
-            defaultValue: '',
-            description: 'Additional --set flags passed verbatim to helm upgrade, e.g. controller.replicaCount=3'
-        )
+        string(name: 'SERVICE_NAME', defaultValue: 'argocd', description: 'Folder name under Kubernetes root, for example argocd, nginx-ingress, cert-manager, agic.')
+        string(name: 'CHART_SUBDIR', defaultValue: '', description: 'Optional chart folder inside the service folder, for example helmchart for agic. Leave empty to auto-detect.')
+        string(name: 'RELEASE_NAME', defaultValue: '', description: 'Helm release name. Leave empty to use SERVICE_NAME.')
+        string(name: 'NAMESPACE', defaultValue: 'default', description: 'Target namespace for the Helm release.')
+        string(name: 'KUBE_CONTEXT', defaultValue: '', description: 'Optional kube context to use after kubeconfig is configured.')
+        choice(name: 'AUTH_METHOD', choices: ['kubeconfig', 'aws-eks', 'azure-aks', 'current-context'], description: 'How Jenkins should authenticate to the Kubernetes cluster.')
+        string(name: 'KUBECONFIG_CREDENTIAL_ID', defaultValue: 'kubeconfig', description: 'Jenkins Secret file credential ID used when AUTH_METHOD=kubeconfig.')
+        string(name: 'CLUSTER_NAME', defaultValue: '', description: 'Cluster name for aws-eks or azure-aks.')
+        string(name: 'AWS_REGION', defaultValue: 'ap-southeast-1', description: 'AWS region when AUTH_METHOD=aws-eks.')
+        string(name: 'AZURE_RESOURCE_GROUP', defaultValue: '', description: 'Azure resource group when AUTH_METHOD=azure-aks.')
+        string(name: 'KUBERNETES_ROOT', defaultValue: 'kubernetes', description: 'Path to Kubernetes folders inside the checked-out repo.')
+        string(name: 'MANIFEST_REPO_URL', defaultValue: '', description: 'Optional Git URL for the Kubernetes manifests repo. Leave empty to use current checkout.')
+        string(name: 'MANIFEST_REPO_BRANCH', defaultValue: 'main', description: 'Branch to checkout when MANIFEST_REPO_URL is set.')
+        string(name: 'VALUES_FILE', defaultValue: '', description: 'Optional values file path. Leave empty to use values.yaml from the chart folder if present.')
+        text(name: 'EXTRA_HELM_ARGS', defaultValue: '', description: 'Extra Helm flags, for example --set image.tag=1.2.3. Keep one command-line string.')
+        booleanParam(name: 'DRY_RUN', defaultValue: true, description: 'Render and server dry-run only. No release changes.')
+        booleanParam(name: 'VALIDATE_ONLY', defaultValue: false, description: 'Stop after dependency update, lint, template, and dry-run.')
+        booleanParam(name: 'REQUIRE_APPROVAL', defaultValue: true, description: 'Ask for manual approval before a real helm upgrade.')
     }
 
-    // Chart catalogue — maps logical name → repo alias, repo URL, chart path, default namespace, default release name
     environment {
+        KUBECONFIG = "${WORKSPACE}/.kube/config"
+        SRC_DIR = "${WORKSPACE}/source"
         HELM_CACHE_HOME = "${WORKSPACE}/.helm/cache"
         HELM_CONFIG_HOME = "${WORKSPACE}/.helm/config"
         HELM_DATA_HOME = "${WORKSPACE}/.helm/data"
     }
 
     options {
-        buildDiscarder(logRotator(numToKeepStr: '20'))
-        timeout(time: 30, unit: 'MINUTES')
-        timestamps()
-        disableConcurrentBuilds()
         ansiColor('xterm')
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        disableConcurrentBuilds()
+        timestamps()
+        timeout(time: 40, unit: 'MINUTES')
     }
 
     stages {
-
         stage('Checkout') {
             steps {
                 checkout scm
                 script {
-                    env.GIT_COMMIT_SHORT = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
-                    echo "Repo @ ${env.GIT_COMMIT_SHORT} | chart=${params.CHART} env=${params.ENVIRONMENT}"
+                    if (params.MANIFEST_REPO_URL?.trim()) {
+                        dir(env.SRC_DIR) {
+                            git branch: params.MANIFEST_REPO_BRANCH, url: params.MANIFEST_REPO_URL
+                        }
+                        env.K8S_ROOT_ABS = "${env.SRC_DIR}/${params.KUBERNETES_ROOT}"
+                    } else {
+                        env.K8S_ROOT_ABS = "${env.WORKSPACE}/${params.KUBERNETES_ROOT}"
+                    }
                 }
             }
         }
 
-        stage('Resolve Chart Config') {
+        stage('Resolve Chart') {
             steps {
                 script {
-                    // Central catalogue — extend this map as you add charts
-                    def catalogue = [
-                        'nginx-ingress': [
-                            repoAlias : 'ingress-nginx',
-                            repoUrl   : 'https://kubernetes.github.io/ingress-nginx',
-                            chartPath : 'ingress-nginx/ingress-nginx',
-                            namespace : 'ingress-nginx',
-                            release   : 'ingress-nginx',
-                            valuesFile: 'kubernetes/nginx-ingress/values.yaml'
-                        ],
-                        'external-dns': [
-                            repoAlias : 'external-dns',
-                            repoUrl   : 'https://kubernetes-sigs.github.io/external-dns',
-                            chartPath : 'external-dns/external-dns',
-                            namespace : 'external-dns',
-                            release   : 'external-dns',
-                            valuesFile: 'kubernetes/external-dns/values.yaml'
-                        ],
-                        'istio-base': [
-                            repoAlias : 'istio',
-                            repoUrl   : 'https://istio-release.storage.googleapis.com/charts',
-                            chartPath : 'istio/base',
-                            namespace : 'istio-system',
-                            release   : 'istio-base',
-                            valuesFile: 'kubernetes/istio/base/values.yaml'
-                        ],
-                        'istio-istiod': [
-                            repoAlias : 'istio',
-                            repoUrl   : 'https://istio-release.storage.googleapis.com/charts',
-                            chartPath : 'istio/istiod',
-                            namespace : 'istio-system',
-                            release   : 'istiod',
-                            valuesFile: 'kubernetes/istio/istiod/values.yaml'
-                        ],
-                        'cert-manager': [
-                            repoAlias : 'jetstack',
-                            repoUrl   : 'https://charts.jetstack.io',
-                            chartPath : 'jetstack/cert-manager',
-                            namespace : 'cert-manager',
-                            release   : 'cert-manager',
-                            valuesFile: 'kubernetes/cert-manager/values.yaml'
-                        ],
-                        'kube-prometheus-stack': [
-                            repoAlias : 'prometheus-community',
-                            repoUrl   : 'https://prometheus-community.github.io/helm-charts',
-                            chartPath : 'prometheus-community/kube-prometheus-stack',
-                            namespace : 'monitoring',
-                            release   : 'kube-prometheus-stack',
-                            valuesFile: 'kubernetes/kube-prometheus-stack/values.yaml'
-                        ]
-                    ]
-
-                    def cfg = catalogue[params.CHART]
-                    if (!cfg) {
-                        error("Unknown chart '${params.CHART}'. Add it to the catalogue in the Jenkinsfile.")
+                    validateName('SERVICE_NAME', params.SERVICE_NAME)
+                    validatePath('KUBERNETES_ROOT', params.KUBERNETES_ROOT)
+                    if (params.CHART_SUBDIR?.trim()) {
+                        validatePath('CHART_SUBDIR', params.CHART_SUBDIR)
                     }
 
-                    env.REPO_ALIAS  = cfg.repoAlias
-                    env.REPO_URL    = cfg.repoUrl
-                    env.CHART_PATH  = cfg.chartPath
-                    env.K8S_NS      = params.NAMESPACE   ?: cfg.namespace
-                    env.RELEASE     = params.RELEASE_NAME ?: cfg.release
-                    env.VALUES_FILE = cfg.valuesFile
-                    env.CHART_VER_FLAG = params.CHART_VERSION ? "--version '${params.CHART_VERSION}'" : ''
+                    def servicePath = "${env.K8S_ROOT_ABS}/${params.SERVICE_NAME}"
+                    if (!fileExists(servicePath)) {
+                        error("Service folder not found: ${servicePath}")
+                    }
+
+                    if (params.CHART_SUBDIR?.trim()) {
+                        env.CHART_PATH = "${servicePath}/${params.CHART_SUBDIR}"
+                    } else if (fileExists("${servicePath}/Chart.yaml")) {
+                        env.CHART_PATH = servicePath
+                    } else if (fileExists("${servicePath}/helmchart/Chart.yaml")) {
+                        env.CHART_PATH = "${servicePath}/helmchart"
+                    } else {
+                        error("Chart.yaml not found in ${servicePath} or ${servicePath}/helmchart")
+                    }
+
+                    if (!fileExists("${env.CHART_PATH}/Chart.yaml")) {
+                        error("Chart.yaml not found in ${env.CHART_PATH}")
+                    }
+
+                    env.RELEASE = params.RELEASE_NAME?.trim() ?: params.SERVICE_NAME
+
+                    if (params.VALUES_FILE?.trim()) {
+                        validatePath('VALUES_FILE', params.VALUES_FILE)
+                        env.VALUES_PATH = "${env.WORKSPACE}/${params.VALUES_FILE}"
+                        if (!fileExists(env.VALUES_PATH)) {
+                            env.VALUES_PATH = "${env.SRC_DIR}/${params.VALUES_FILE}"
+                        }
+                        if (!fileExists(env.VALUES_PATH)) {
+                            error("VALUES_FILE not found: ${params.VALUES_FILE}")
+                        }
+                    } else if (fileExists("${env.CHART_PATH}/values.yaml")) {
+                        env.VALUES_PATH = "${env.CHART_PATH}/values.yaml"
+                    } else {
+                        env.VALUES_PATH = ''
+                    }
 
                     echo """
-Chart config resolved:
-  repo      : ${env.REPO_ALIAS} → ${env.REPO_URL}
-  chart     : ${env.CHART_PATH} ${env.CHART_VER_FLAG}
+Helm deploy
+  service   : ${params.SERVICE_NAME}
+  chart     : ${env.CHART_PATH}
   release   : ${env.RELEASE}
-  namespace : ${env.K8S_NS}
-  values    : ${env.VALUES_FILE}
+  namespace : ${params.NAMESPACE}
+  values    : ${env.VALUES_PATH ?: '(none)'}
+  auth      : ${params.AUTH_METHOD}
+  cluster   : ${params.CLUSTER_NAME ?: '(from kubeconfig/current context)'}
+  dry run   : ${params.DRY_RUN}
 """
                 }
             }
         }
 
-        stage('Configure kubectl') {
+        stage('Configure Cluster') {
             steps {
-                withCredentials([
-                    string(credentialsId: "aws-account-id-${params.ENVIRONMENT}", variable: 'AWS_ACCOUNT_ID'),
-                    string(credentialsId: 'aws-access-key-id',     variable: 'AWS_ACCESS_KEY_ID'),
-                    string(credentialsId: 'aws-secret-access-key', variable: 'AWS_SECRET_ACCESS_KEY')
-                ]) {
+                script {
+                    sh "mkdir -p '${env.WORKSPACE}/.kube' '${env.HELM_CACHE_HOME}' '${env.HELM_CONFIG_HOME}' '${env.HELM_DATA_HOME}'"
+
+                    if (params.AUTH_METHOD == 'kubeconfig') {
+                        if (!params.KUBECONFIG_CREDENTIAL_ID?.trim()) {
+                            error('KUBECONFIG_CREDENTIAL_ID is required when AUTH_METHOD=kubeconfig.')
+                        }
+                        withCredentials([file(credentialsId: params.KUBECONFIG_CREDENTIAL_ID, variable: 'KCFG')]) {
+                            sh "cp \"\$KCFG\" '${env.KUBECONFIG}'"
+                        }
+                    } else if (params.AUTH_METHOD == 'aws-eks') {
+                        requireParam('CLUSTER_NAME', params.CLUSTER_NAME)
+                        requireParam('AWS_REGION', params.AWS_REGION)
+                        sh "aws eks update-kubeconfig --name '${params.CLUSTER_NAME}' --region '${params.AWS_REGION}' --kubeconfig '${env.KUBECONFIG}'"
+                    } else if (params.AUTH_METHOD == 'azure-aks') {
+                        requireParam('CLUSTER_NAME', params.CLUSTER_NAME)
+                        requireParam('AZURE_RESOURCE_GROUP', params.AZURE_RESOURCE_GROUP)
+                        sh "az aks get-credentials --resource-group '${params.AZURE_RESOURCE_GROUP}' --name '${params.CLUSTER_NAME}' --file '${env.KUBECONFIG}' --overwrite-existing"
+                    } else {
+                        sh "KUBECONFIG= kubectl config view --minify --raw > '${env.KUBECONFIG}'"
+                    }
+
+                    if (params.KUBE_CONTEXT?.trim()) {
+                        sh "kubectl --kubeconfig '${env.KUBECONFIG}' config use-context '${params.KUBE_CONTEXT}'"
+                    }
+
                     sh """
-                        aws eks update-kubeconfig \\
-                            --name    '${params.CLUSTER_NAME}' \\
-                            --region  '${params.AWS_REGION}' \\
-                            --kubeconfig '${WORKSPACE}/.kube/config'
+                        kubectl --kubeconfig '${env.KUBECONFIG}' cluster-info
+                        kubectl --kubeconfig '${env.KUBECONFIG}' config current-context
                     """
                 }
-                sh "kubectl --kubeconfig='${WORKSPACE}/.kube/config' cluster-info"
             }
         }
 
-        stage('Add Helm Repo') {
+        stage('Dependency Update') {
             steps {
-                sh """
-                    helm repo add '${env.REPO_ALIAS}' '${env.REPO_URL}' --force-update
-                    helm repo update
-                """
+                sh "helm dependency update '${env.CHART_PATH}'"
             }
         }
 
         stage('Lint') {
             steps {
                 script {
-                    def valuesFlag = fileExists(env.VALUES_FILE) ? "--values '${env.VALUES_FILE}'" : ''
+                    def valuesFlag = env.VALUES_PATH ? "--values '${env.VALUES_PATH}'" : ''
                     sh """
-                        helm lint ${env.CHART_PATH} \\
-                            ${valuesFlag} \\
-                            --namespace '${env.K8S_NS}' \\
-                            --set global.environment='${params.ENVIRONMENT}' \\
+                        helm lint '${env.CHART_PATH}' \
+                            ${valuesFlag} \
+                            --namespace '${params.NAMESPACE}' \
                             ${params.EXTRA_HELM_ARGS}
                     """
                 }
             }
         }
 
-        stage('Diff (dry-run)') {
+        stage('Render Template') {
             steps {
                 script {
-                    def valuesFlag = fileExists(env.VALUES_FILE) ? "--values '${env.VALUES_FILE}'" : ''
-                    def verFlag    = env.CHART_VER_FLAG
+                    def valuesFlag = env.VALUES_PATH ? "--values '${env.VALUES_PATH}'" : ''
                     sh """
-                        helm upgrade --install '${env.RELEASE}' ${env.CHART_PATH} \\
-                            ${verFlag} \\
-                            ${valuesFlag} \\
-                            --namespace        '${env.K8S_NS}' \\
-                            --create-namespace \\
-                            --set global.environment='${params.ENVIRONMENT}' \\
-                            ${params.EXTRA_HELM_ARGS} \\
-                            --kubeconfig '${WORKSPACE}/.kube/config' \\
-                            --dry-run \\
-                            --debug 2>&1 | head -200
+                        helm template '${env.RELEASE}' '${env.CHART_PATH}' \
+                            ${valuesFlag} \
+                            --namespace '${params.NAMESPACE}' \
+                            ${params.EXTRA_HELM_ARGS} \
+                            > '${env.WORKSPACE}/rendered.yaml'
+
+                        kubectl apply \
+                            --kubeconfig '${env.KUBECONFIG}' \
+                            -f '${env.WORKSPACE}/rendered.yaml' \
+                            --dry-run=client \
+                            --validate=true
                     """
                 }
             }
         }
 
-        stage('Deploy') {
+        stage('Server Dry Run') {
             steps {
                 script {
-                    def valuesFlag = fileExists(env.VALUES_FILE) ? "--values '${env.VALUES_FILE}'" : ''
-                    def verFlag    = env.CHART_VER_FLAG
+                    def valuesFlag = env.VALUES_PATH ? "--values '${env.VALUES_PATH}'" : ''
                     sh """
-                        helm upgrade --install '${env.RELEASE}' ${env.CHART_PATH} \\
-                            ${verFlag} \\
-                            ${valuesFlag} \\
-                            --namespace        '${env.K8S_NS}' \\
-                            --create-namespace \\
-                            --set global.environment='${params.ENVIRONMENT}' \\
-                            ${params.EXTRA_HELM_ARGS} \\
-                            --kubeconfig '${WORKSPACE}/.kube/config' \\
-                            --wait    \\
-                            --timeout 10m \\
-                            --atomic
+                        helm upgrade --install '${env.RELEASE}' '${env.CHART_PATH}' \
+                            ${valuesFlag} \
+                            --namespace '${params.NAMESPACE}' \
+                            --create-namespace \
+                            --kubeconfig '${env.KUBECONFIG}' \
+                            --dry-run=server \
+                            --debug \
+                            ${params.EXTRA_HELM_ARGS}
+                    """
+                }
+            }
+        }
+
+        stage('Approval') {
+            when {
+                expression { !params.DRY_RUN && !params.VALIDATE_ONLY && params.REQUIRE_APPROVAL }
+            }
+            steps {
+                input message: "Deploy Helm release ${env.RELEASE} to ${params.CLUSTER_NAME ?: params.KUBE_CONTEXT ?: 'current cluster'} / ${params.NAMESPACE}?", ok: 'Deploy'
+            }
+        }
+
+        stage('Deploy') {
+            when {
+                expression { !params.DRY_RUN && !params.VALIDATE_ONLY }
+            }
+            steps {
+                script {
+                    def valuesFlag = env.VALUES_PATH ? "--values '${env.VALUES_PATH}'" : ''
+                    sh """
+                        helm upgrade --install '${env.RELEASE}' '${env.CHART_PATH}' \
+                            ${valuesFlag} \
+                            --namespace '${params.NAMESPACE}' \
+                            --create-namespace \
+                            --kubeconfig '${env.KUBECONFIG}' \
+                            --wait \
+                            --atomic \
+                            --timeout 10m \
+                            ${params.EXTRA_HELM_ARGS}
                     """
                 }
             }
         }
 
         stage('Verify') {
+            when {
+                expression { !params.DRY_RUN && !params.VALIDATE_ONLY }
+            }
             steps {
                 sh """
-                    echo "=== Helm release status ==="
-                    helm status '${env.RELEASE}' \\
-                        --namespace '${env.K8S_NS}' \\
-                        --kubeconfig '${WORKSPACE}/.kube/config'
-
-                    echo "=== Pods in ${env.K8S_NS} ==="
-                    kubectl --kubeconfig='${WORKSPACE}/.kube/config' \\
-                        get pods -n '${env.K8S_NS}' -o wide
-
-                    echo "=== All Helm releases ==="
-                    helm list --all-namespaces \\
-                        --kubeconfig '${WORKSPACE}/.kube/config'
+                    helm status '${env.RELEASE}' --namespace '${params.NAMESPACE}' --kubeconfig '${env.KUBECONFIG}'
+                    kubectl --kubeconfig '${env.KUBECONFIG}' get all -n '${params.NAMESPACE}' -o wide || true
+                    kubectl --kubeconfig '${env.KUBECONFIG}' get events -n '${params.NAMESPACE}' --sort-by='.lastTimestamp' | tail -30 || true
                 """
             }
         }
@@ -268,14 +257,39 @@ Chart config resolved:
 
     post {
         always {
-            sh 'rm -rf "${WORKSPACE}/.kube" "${WORKSPACE}/.helm" || true'
-            cleanWs()
+            archiveArtifacts artifacts: 'rendered.yaml', allowEmptyArchive: true
+            sh "rm -rf '${env.WORKSPACE}/.kube' '${env.WORKSPACE}/.helm' '${env.SRC_DIR}' || true"
+            cleanWs(deleteDirs: true, disableDeferredWipeout: true)
         }
         success {
-            echo "✅ ${params.CHART} (${env.RELEASE}) deployed to ${params.CLUSTER_NAME}/${env.K8S_NS} [${params.ENVIRONMENT}]"
+            echo "Helm pipeline completed for ${params.SERVICE_NAME}/${env.RELEASE}."
         }
         failure {
-            echo "❌ Helm deploy failed — check the stage logs above."
+            echo "Helm pipeline failed for ${params.SERVICE_NAME}/${env.RELEASE}."
         }
+    }
+}
+
+void validateName(String field, String value) {
+    if (!value?.trim()) {
+        error("${field} is required.")
+    }
+    if (!(value ==~ /^[A-Za-z0-9._-]+$/)) {
+        error("${field} may contain only letters, numbers, dot, underscore, and dash.")
+    }
+}
+
+void validatePath(String field, String value) {
+    if (!value?.trim()) {
+        error("${field} is required.")
+    }
+    if (value.contains('..') || value.startsWith('/') || value.startsWith('\\')) {
+        error("${field} must be a relative path without '..'.")
+    }
+}
+
+void requireParam(String field, String value) {
+    if (!value?.trim()) {
+        error("${field} is required.")
     }
 }
